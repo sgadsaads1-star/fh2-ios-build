@@ -1,0 +1,81 @@
+name: Build FH2 iOS (unsigned IPA)
+
+# Run by hand from the Actions tab.
+# The repository itself holds NO game files, so it can be public while it builds:
+#   secret XEX_ZIP_URL  = direct download link to a zip with your 3 .xex files (kept in private storage)
+#   secret IPA_PASSWORD = password used to encrypt the IPA before it is uploaded as an artifact
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15          # Apple Silicon runner
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf ~/Library/Developer/CoreSimulator /Library/Developer/CoreSimulator/Profiles/Runtimes || true
+          ls -d /Applications/Xcode_*.app | grep -v "$(xcode-select -p | cut -d/ -f1-3)" | xargs sudo rm -rf || true
+          df -h /
+
+      - name: Install tools
+        run: brew install cmake ninja p7zip || true
+
+      - name: Download your game's .xex files (from private storage)
+        env:
+          XEX_ZIP_URL: ${{ secrets.XEX_ZIP_URL }}
+        run: |
+          mkdir -p assets/game_root
+          curl -sSL "$XEX_ZIP_URL" -o /tmp/xex.zip
+          unzip -j -o /tmp/xex.zip '*.xex' -d assets/game_root/ > /dev/null
+          rm /tmp/xex.zip
+          ls assets/game_root
+
+      - name: Fetch third-party sources
+        run: python3 tools/fetch_thirdparty.py
+
+      - name: Build the code generator (host)
+        run: |
+          cmake --preset mac-arm64 -S sdk
+          cmake --build sdk/out/build/mac-arm64 --config Release --target rexglue
+
+      - name: Generate the game's C++
+        run: |
+          REXGLUE="$(find sdk/out/build/mac-arm64 -name rexglue -type f -perm -u+x | head -1)" tools/codegen.sh app
+          rm -rf sdk/out/build/mac-arm64
+          df -h /
+
+      - name: Build the SDK for iOS
+        run: |
+          cmake --preset ios-arm64 -S sdk
+          cmake --build sdk/out/build/ios-arm64 --config Release
+
+      - name: Build the app (no signing)
+        run: |
+          cmake --preset ios-arm64 -S app -DFH2_IOS_BUNDLE_IDENTIFIER=com.example.fh2
+          cd app/out/build/ios-arm64
+          xcodebuild -project fh2.xcodeproj -target fh2 -configuration Release -sdk iphoneos \
+                     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+      - name: Package as IPA and encrypt it
+        env:
+          IPA_PASSWORD: ${{ secrets.IPA_PASSWORD }}
+        run: |
+          mkdir -p ipa/Payload
+          cp -R app/out/build/ios-arm64/Release-iphoneos/fh2.app ipa/Payload/
+          (cd ipa && zip -qry ../fh2-unsigned.ipa Payload)
+          7z a -t7z -mhe=on -p"$IPA_PASSWORD" fh2-unsigned.7z fh2-unsigned.ipa > /dev/null
+
+      # Only the password-protected archive is uploaded: on a public repository artifacts can be downloaded by others.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fh2-unsigned-encrypted
+          path: fh2-unsigned.7z
+          retention-days: 1
+
+      - name: Show the end of the codegen log on failure
+        if: failure()
+        run: tail -n 80 app/codegen.log || true
